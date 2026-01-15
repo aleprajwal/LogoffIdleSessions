@@ -1,8 +1,13 @@
 ﻿
 <#
     Purpose : Log off idle sessions using threshold in config settings
+    Policy  : Do NOT log off Active users; only act on non-active (e.g., Disc/Idle)
     Author  : Adapted from Dave Haldane
-    Date    : Updated on 10 December 2025
+    Date    : 15 January 2026 (v2.2)
+#>
+<#
+    Version v2.2
+    Dedup script added to avoid multiple runs close together triggered upon Lock and Unlock in Task Scheduler
 #>
 
 # CONFIGURATION
@@ -10,11 +15,58 @@ $IdleThresholdMinutes = 180
 $Date = Get-Date -Format yyyy-MM-dd
 $LogPath = "C:\ConnectedLibraries\Logs\IdleLogs\IdleLogoff-$Date.log"
 
+# Dedup + state
+$StatePath  = Join-Path $env:ProgramData 'ConnectedLibraries\IdleLogoff\state.json'
+$DedupWindowSeconds = 120                        # Suppress duplicate runs within this window
+
 # Ensure log folder exists
 $logFolder = Split-Path $LogPath
 if (!(Test-Path $logFolder)) {
     New-Item -Path $logFolder -ItemType Directory -Force | Out-Null
 }
+
+# Ensure state directory exists (before any read/write)
+$stateDir = Split-Path $StatePath
+if (!(Test-Path $stateDir)) {
+    New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+}
+
+# Load state (hashtable style)
+$state = @{}   # hashtable
+if (Test-Path $StatePath) {
+    try {
+        $raw = Get-Content -Raw -Path $StatePath
+        if ($raw) {
+            $tmp = $raw | ConvertFrom-Json
+            # Convert PSCustomObject to hashtable so we can use indexer syntax everywhere
+            if ($tmp -isnot [hashtable]) {
+                $state = @{}
+                foreach ($p in $tmp.PSObject.Properties) { $state[$p.Name] = $p.Value }
+            } else {
+                $state = $tmp
+            }
+        }
+    } catch {
+        Add-Content -Path $LogPath -Value ("[{0}] [WARN] State file unreadable; starting fresh. {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss.fff"), $_.Exception.Message)
+        $state = @{}
+    }
+}
+
+# Ensure container for non-active trackers
+if (-not $state.ContainsKey('NonActive')) { $state['NonActive'] = @{} }
+
+# --- Dedup check ---
+$nowUtc = [DateTime]::UtcNow
+if ($state.ContainsKey('LastRunUtc')) {
+    $last = [datetime]$state['LastRunUtc']
+    if ($nowUtc - $last -lt [TimeSpan]::FromSeconds($DedupWindowSeconds)) {
+        $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+        Add-Content -Path $LogPath -Value ("`n[{0}] Skipped due to dedup window ({1}s). LastRunUtc={2}" -f $timestamp, $DedupWindowSeconds, $last.ToString("o"))
+        return
+    }
+}
+# Record this run's timestamp (persist at end)
+$state['LastRunUtc'] = $nowUtc
 
 # Start log entry
 $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
